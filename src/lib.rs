@@ -754,12 +754,17 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
     ///   node's post-interest, pre-credit value.
     ///
     /// Each value is checked only where the state is authoritative. In a
-    /// `complete` projection everything is checked. Otherwise, a node's own
-    /// value is checked once `is_seeded` holds for it, and the top identity is
-    /// not checked, because a partial seeding cannot tell who leads. The normal
-    /// form (`consumed_votes_from_first_voted_node == 0` when the creator is the
+    /// `complete` projection every snapshot is checked; otherwise a node's own
+    /// value is checked once `is_seeded` holds for it. The top identity depends
+    /// on every node's vote, so it is checked only where the caller's
+    /// `top_known` holds (DEC-438: always in a complete projection; in a
+    /// window-anchored pass once every registered node's vote is known), which
+    /// is asked only when the comparison would refuse. The normal form
+    /// (`consumed_votes_from_first_voted_node == 0` when the creator is the
     /// first-voted node) reads no state, so it is checked in every case; it is
-    /// also the blockchain's FR9 Tier 1 header form.
+    /// also the blockchain's FR9 Tier 1 header form. Whether a normal-form
+    /// block's creator is entitled (I-10) is the blockchain's check: it
+    /// depends on the deviation-run state, which this crate does not know.
     ///
     /// Returns `Ok(false)` on a mismatch (exact evidence for the caller), and
     /// `Err` only for [`VoteEngineError::NotParameterized`] or an interest
@@ -769,6 +774,7 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
         block: &BlockView<'_>,
         complete: bool,
         is_seeded: impl Fn(u32) -> bool,
+        top_known: impl FnOnce() -> bool,
     ) -> Result<bool, VoteEngineError> {
         let params = self.params()?;
         let snapshot =
@@ -782,7 +788,7 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
         if first_voted == creator {
             return Ok(recorded == 0);
         }
-        if complete && self.top_creator() != Some(first_voted) {
+        if self.top_creator() != Some(first_voted) && top_known() {
             return Ok(false);
         }
         if (complete || is_seeded(first_voted)) && recorded != snapshot(first_voted)? {
@@ -914,6 +920,14 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
     /// fewer than `rank` nodes precede it in the (vote descending, node-id
     /// ascending) order. Intended as the frequent Epic 8 / FR44 admitted-set
     /// membership check.
+    ///
+    /// `rank` is a **count**, not FR47's rank index (DEC-408): ranks count
+    /// from 0, and FR47's `k`-th grace expiry admits rank `k`, so the
+    /// admitted set at step `k` is ranks `0..=k` — the band
+    /// `is_creator_within_rank(k + 1, x)`, and FR44's "is the current
+    /// creator" is `k = 0`, the band of 1. The blockchain writes that mapping
+    /// once (`creator.rs` `admitted`, DEC-440); callers there use it, not
+    /// this count directly.
     pub fn is_creator_within_rank(&self, rank: usize, node_id: u32) -> bool {
         let idx = node_id as usize;
         if rank == 0 || idx >= MAX_NODES {
@@ -2262,7 +2276,10 @@ mod tests {
         let crypto = test_crypto();
         let mut buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
         let block = deviation_with_credits(&mut buf, &crypto, 2100, 4200);
-        assert_eq!(engine.check_header(&block, true, |_| true), Ok(true));
+        assert_eq!(
+            engine.check_header(&block, true, |_| true, || true),
+            Ok(true)
+        );
 
         engine
             .apply_block(block, |_| false, None, None)
@@ -2313,7 +2330,10 @@ mod tests {
         let nt = nt_with_vote(3);
         let mut buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
         let block = make_block_view(3, 2100, 3, 0, Some(nt.as_bytes()), &mut buf, &crypto);
-        assert_eq!(engine.check_header(&block, true, |_| true), Ok(true));
+        assert_eq!(
+            engine.check_header(&block, true, |_| true, || true),
+            Ok(true)
+        );
         engine
             .apply_block(block, |_| false, None, None)
             .expect("apply block must succeed");
@@ -2351,14 +2371,14 @@ mod tests {
                 &crypto,
             );
             assert_eq!(
-                engine.check_header(&block, true, all),
+                engine.check_header(&block, true, all, || true),
                 Ok(false),
                 "{consumed}/{recorded}"
             );
         }
         let mut buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
         let block = make_block_view(3, 4200, 3, 0, Some(nt.as_bytes()), &mut buf, &crypto);
-        assert_eq!(engine.check_header(&block, true, all), Ok(true));
+        assert_eq!(engine.check_header(&block, true, all, || true), Ok(true));
 
         // Deviation block: the creator's own credit counted (AR-005); a wrong
         // first-voted snapshot; a first-voted node that is not the top.
@@ -2366,17 +2386,65 @@ mod tests {
             let mut buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
             let block = deviation_with_credits(&mut buf, &crypto, consumed, recorded);
             assert_eq!(
-                engine.check_header(&block, true, all),
+                engine.check_header(&block, true, all, || true),
                 Ok(false),
                 "{consumed}/{recorded}"
             );
         }
         let mut buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
         let block = make_block_view(7, 0, 5, 2100, None, &mut buf, &crypto);
-        assert_eq!(engine.check_header(&block, true, all), Ok(false));
+        assert_eq!(engine.check_header(&block, true, all, || true), Ok(false));
         // ... which a partial projection cannot judge: only seeded values count.
-        assert_eq!(engine.check_header(&block, false, |n| n == 5), Ok(true));
-        assert_eq!(engine.check_header(&block, false, |_| false), Ok(true));
+        assert_eq!(
+            engine.check_header(&block, false, |n| n == 5, || false),
+            Ok(true)
+        );
+        assert_eq!(
+            engine.check_header(&block, false, |_| false, || false),
+            Ok(true)
+        );
+        // DEC-438: once every vote is known the partial projection judges the
+        // top too, and a seeded snapshot that matches does not save it.
+        assert_eq!(
+            engine.check_header(&block, false, |n| n == 5, || true),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn check_header_asks_whether_the_top_is_known_only_to_refuse() {
+        // DEC-438: `top_known` is evaluated only when the first-voted node is
+        // not the top, so a valid deviation never pays for it.
+        let mut engine = TestEngine::new_for_test(test_vote_scale(), TEST_VOTE_INTEREST);
+        engine.set_accumulated_vote_for_test(3, 4000);
+        engine.set_accumulated_vote_for_test(5, 2000);
+        let crypto = test_crypto();
+        let asked = core::cell::Cell::new(0u32);
+        let known = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        // Node 3 leads: a deviation naming it, with its snapshot, holds.
+        let mut buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
+        let block = make_block_view(7, 0, 3, 4200, None, &mut buf, &crypto);
+        assert_eq!(
+            engine.check_header(&block, false, |_| false, known),
+            Ok(true)
+        );
+        assert_eq!(asked.get(), 0);
+        // Naming node 5 (not the top): refused where the top is known, and
+        // trusted where it is not.
+        let mut buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
+        let block = make_block_view(7, 0, 5, 2100, None, &mut buf, &crypto);
+        assert_eq!(
+            engine.check_header(&block, false, |_| false, known),
+            Ok(false)
+        );
+        assert_eq!(asked.get(), 1);
+        assert_eq!(
+            engine.check_header(&block, false, |_| false, || false),
+            Ok(true)
+        );
     }
 
     #[test]
@@ -2387,11 +2455,20 @@ mod tests {
         let crypto = test_crypto();
         let mut buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
         let block = make_block_view(4, 9999, 4, 0, None, &mut buf, &crypto);
-        assert_eq!(engine.check_header(&block, false, |_| false), Ok(true));
-        assert_eq!(engine.check_header(&block, true, |_| false), Ok(false));
+        assert_eq!(
+            engine.check_header(&block, false, |_| false, || false),
+            Ok(true)
+        );
+        assert_eq!(
+            engine.check_header(&block, true, |_| false, || true),
+            Ok(false)
+        );
         let mut buf2 = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
         let block2 = make_block_view(4, 9999, 4, 1, None, &mut buf2, &crypto);
-        assert_eq!(engine.check_header(&block2, false, |_| false), Ok(false));
+        assert_eq!(
+            engine.check_header(&block2, false, |_| false, || false),
+            Ok(false)
+        );
     }
 
     #[test]
@@ -2405,10 +2482,13 @@ mod tests {
         let mut buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
         let block = make_block_view(3, 0, 3, 0, None, &mut buf, &crypto);
         assert_eq!(
-            engine.check_header(&block, true, |_| true),
+            engine.check_header(&block, true, |_| true, || true),
             Err(VoteEngineError::AccumulatedVoteOverflow)
         );
-        assert_eq!(engine.check_header(&block, false, |_| false), Ok(true));
+        assert_eq!(
+            engine.check_header(&block, false, |_| false, || false),
+            Ok(true)
+        );
     }
 
     #[test]
@@ -2419,7 +2499,7 @@ mod tests {
         let mut buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
         let block = make_empty_block(3, &mut buf, &crypto);
         assert_eq!(
-            engine.check_header(&block, true, |_| true),
+            engine.check_header(&block, true, |_| true, || true),
             Err(VoteEngineError::NotParameterized)
         );
     }
