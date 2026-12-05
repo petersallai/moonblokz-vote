@@ -756,10 +756,10 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
     /// Each value is checked only where the state is authoritative. In a
     /// `complete` projection every snapshot is checked; otherwise a node's own
     /// value is checked once `is_seeded` holds for it. The top identity depends
-    /// on every node's vote, so it is checked only where the caller's
-    /// `top_known` holds (DEC-438: always in a complete projection; in a
-    /// window-anchored pass once every registered node's vote is known), which
-    /// is asked only when the comparison would refuse. The normal form
+    /// on every node's vote, so it is checked in a `complete` projection and,
+    /// otherwise, only where the caller's `top_known` holds (DEC-438: in a
+    /// window-anchored pass once every registered node's vote is known),
+    /// which is asked only when the comparison would refuse. The normal form
     /// (`consumed_votes_from_first_voted_node == 0` when the creator is the
     /// first-voted node) reads no state, so it is checked in every case; it is
     /// also the blockchain's FR9 Tier 1 header form. Whether a normal-form
@@ -788,7 +788,7 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
         if first_voted == creator {
             return Ok(recorded == 0);
         }
-        if self.top_creator() != Some(first_voted) && top_known() {
+        if self.top_creator() != Some(first_voted) && (complete || top_known()) {
             return Ok(false);
         }
         if (complete || is_seeded(first_voted)) && recorded != snapshot(first_voted)? {
@@ -856,8 +856,10 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
     ///
     /// Deadline and grace-period progression are deliberately **not** this
     /// crate's concern: the blockchain module (Epic 8 / FR44–FR47) owns the
-    /// deadline registry and, as the grace period expands, walks the same
-    /// projection via [`creator_at_rank`](Self::creator_at_rank).
+    /// deadline registry and, as the grace period expands, admits the ranks
+    /// `0..=k` of the same projection through
+    /// [`is_creator_within_rank`](Self::is_creator_within_rank) (its
+    /// `creator.rs` `admitted`, DEC-440).
     pub fn top_creator(&self) -> Option<u32> {
         let mut top: Option<(u32, u32)> = None;
         for node_id in 0..MAX_NODES {
@@ -2445,6 +2447,18 @@ mod tests {
             engine.check_header(&block, false, |_| false, || false),
             Ok(true)
         );
+        // A complete projection judges the top whatever the predicate says,
+        // and does not ask it (review P8).
+        let asked_before = asked.get();
+        assert_eq!(
+            engine.check_header(&block, true, |_| true, || false),
+            Ok(false)
+        );
+        assert_eq!(
+            engine.check_header(&block, true, |_| true, known),
+            Ok(false)
+        );
+        assert_eq!(asked.get(), asked_before, "not asked when complete");
     }
 
     #[test]
