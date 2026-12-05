@@ -757,8 +757,9 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
     /// `complete` projection every snapshot is checked; otherwise a node's own
     /// value is checked once `is_seeded` holds for it. The top identity depends
     /// on every node's vote, so it is checked in a `complete` projection and,
-    /// otherwise, only where the caller's `top_known` holds (DEC-438: in a
-    /// window-anchored pass once every registered node's vote is known),
+    /// otherwise, only where the caller's `top_known` holds (DEC-438,
+    /// DEC-442: in a window-anchored pass once every registered node's vote is
+    /// known at the block's parent),
     /// which is asked only when the comparison would refuse. The normal form
     /// (`consumed_votes_from_first_voted_node == 0` when the creator is the
     /// first-voted node) reads no state, so it is checked in every case; it is
