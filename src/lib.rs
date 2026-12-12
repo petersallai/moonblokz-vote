@@ -951,10 +951,12 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
         true
     }
 
-    /// Test-only helper: directly set a node's accumulated vote. Not part
-    /// of the runtime API; `seed_from_balance_block` is the runtime seeding path.
-    #[cfg(test)]
-    pub(crate) fn set_accumulated_vote_for_test(&mut self, node_id: u32, value: u32) {
+    /// Test-only helper (`cfg(test)` or the `test-oracle` feature): directly
+    /// set a node's accumulated vote — downstream tests drive the apply's
+    /// overflow with it (blockchain Story 8.4 review). Not part of the runtime
+    /// API; `seed_from_balance_block` is the runtime seeding path.
+    #[cfg(any(test, feature = "test-oracle"))]
+    pub fn set_accumulated_vote_for_test(&mut self, node_id: u32, value: u32) {
         let idx = node_id as usize;
         if idx < MAX_NODES {
             self.accumulated_vote[idx] = value;
