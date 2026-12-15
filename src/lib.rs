@@ -2535,7 +2535,7 @@ mod tests {
         buffer: &'a mut [u8; moonblokz_chain_types::MAX_BLOCK_SIZE],
         crypto: &Crypto,
     ) -> BlockView<'a> {
-        use moonblokz_chain_types::{HEADER_SIZE, twin_fact_size};
+        use moonblokz_chain_types::{HEADER_SIZE, TWIN_FACT_SIZE, write_twin_fact};
         let mut proof_buf = [0u8; moonblokz_chain_types::MAX_BLOCK_SIZE];
         let proof = make_empty_block(c, &mut proof_buf, crypto);
         let mut builder = BlockBuilder::new().header(BlockHeader {
@@ -2551,11 +2551,17 @@ mod tests {
             signature: [0u8; SIGNATURE_SIZE],
         });
         let payload = builder
-            .twin_fact_payload_mut(twin_fact_size(0))
+            .twin_fact_payload_mut(TWIN_FACT_SIZE)
             .ok()
-            .expect("a penalty-only fact block fits");
-        payload[..HEADER_SIZE].copy_from_slice(&proof.serialized_bytes()[..HEADER_SIZE]);
-        payload[HEADER_SIZE + 32..HEADER_SIZE + 36].copy_from_slice(&snapshot.to_le_bytes());
+            .expect("a fact block fits");
+        write_twin_fact(
+            payload,
+            &proof.serialized_bytes()[..HEADER_SIZE],
+            &[0u8; 32],
+            snapshot,
+        )
+        .ok()
+        .expect("the fact payload writes");
         let block = builder
             .build_signed(crypto)
             .ok()
