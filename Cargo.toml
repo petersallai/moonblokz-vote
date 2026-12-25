@@ -14,6 +14,7 @@ categories = ["embedded", "no-std"]
 # `[features]` table below (a consumer overrides via `default-features = false`
 # + an alternate backend feature).
 moonblokz-chain-types = { path = "../moonblokz-chain-types", default-features = false }
+log = { version = "0.4", default-features = false, optional = true }
 
 [features]
 # Test oracle: enables the by-value `VoteEngine::new()` (the executable
@@ -21,6 +22,9 @@ moonblokz-chain-types = { path = "../moonblokz-chain-types", default-features = 
 # derive for that comparison. Never enabled in production builds; downstream
 # crates turn it on from their `[dev-dependencies]` only.
 test-oracle = []
+# The FR64 log records, through the `log` crate (DEC-625); none is written yet
+# (Story 11.6).
+logging = ["dep:log"]
 # The crypto backend is forwarded to `moonblokz-chain-types` (which forwards it
 # on to `moonblokz-crypto`). Exactly one signature scheme must be active
 # (DEC-246); the default is `schnorr`.
