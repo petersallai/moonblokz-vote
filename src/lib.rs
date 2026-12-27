@@ -90,8 +90,11 @@
 //! [`VoteEngine::check_header`] verifies the snapshots (I-09, FR9 Tier 3), and
 //! [`VoteEngine::undo_block`] restores both nodes from them.
 
+mod logging;
+
 use core::cmp::Ordering;
 use core::num::NonZeroU16;
+use logging::{Steps, Tally};
 use moonblokz_chain_types::{
     ApprovalView, BlockView, PAYLOAD_TYPE_APPROVAL, PAYLOAD_TYPE_TWIN_FACT, TwinFactView,
 };
@@ -447,13 +450,60 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
         }
         // Commit: the identical per-node computation, now writing. Each node's
         // value depends only on its own pre-apply slots plus the blocks.
+        let mut tally = Tally::start();
         for node_id in 0..MAX_NODES {
             let (value, held) =
                 self.apply_value_for(params, node_id, &block, exit, candidate, &credit_excluded)?;
+            let before = self.accumulated_vote[node_id];
+            tally.node(node_id, before, value, || {
+                Self::steps_of(
+                    params, node_id, &block, exit, candidate, before, value, held,
+                )
+            });
             self.accumulated_vote[node_id] = value;
             self.late_held[node_id] = held;
         }
+        tally.end("apply", &block);
         Ok(())
+    }
+
+    /// For the log record: the steps by which `block` takes `node_id`'s vote
+    /// from `below` to `above`, or `None` when interest alone does. `held` is
+    /// the hold count above the block. Whether a credit was given is read off
+    /// the values, so the caller's predicate, which may read the storage, is
+    /// not asked again.
+    #[allow(clippy::too_many_arguments)]
+    fn steps_of(
+        params: VoteParams,
+        node_id: usize,
+        block: &BlockView<'_>,
+        exit: Option<&BlockView<'_>>,
+        candidate: Option<usize>,
+        below: u32,
+        above: u32,
+        held: u8,
+    ) -> Option<Steps> {
+        let creator = block.creator() as usize;
+        let first_voted = block.first_voted_node() as usize;
+        let hold_ends = held == 0 && Self::hold_moves(block, exit, node_id).1 > 0;
+        let moved = Self::apply_growth_to_value(params, below) != Ok(above);
+        if !moved && !hold_ends {
+            return None;
+        }
+        let reset = Self::reset_by(block, node_id);
+        let step = |holds: bool, word| (moved && holds).then_some(word);
+        Some(Steps([
+            step(node_id == creator, "creator"),
+            step(first_voted != creator && node_id == first_voted, "penalty"),
+            step(
+                twin_reset(block).is_some_and(|(node, _)| node as usize == node_id),
+                "twin",
+            ),
+            step(listed(block, node_id).is_some(), "late"),
+            step(!reset && Self::credited(block, node_id), "credit"),
+            step(!reset && candidate == Some(node_id), "liveness"),
+            hold_ends.then_some("hold-end"),
+        ]))
     }
 
     /// One node's post-apply accumulated vote and hold count, without mutating
@@ -663,6 +713,7 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
         // Commit: repeat the identical per-node computation, now writing. Each
         // node's value depends only on its own pre-undo slots plus the blocks,
         // so in-place writes cannot influence later nodes.
+        let mut tally = Tally::start();
         for node_id in 0..MAX_NODES {
             let (value, held) = self.undo_value_for(
                 params,
@@ -673,9 +724,16 @@ impl<const MAX_NODES: usize> VoteEngine<MAX_NODES> {
                 candidate,
                 &credit_excluded,
             )?;
+            let (above, held_above) = (self.accumulated_vote[node_id], self.late_held[node_id]);
+            tally.node(node_id, above, value, || {
+                Self::steps_of(
+                    params, node_id, &block, exit, candidate, value, above, held_above,
+                )
+            });
             self.accumulated_vote[node_id] = value;
             self.late_held[node_id] = held;
         }
+        tally.end("undo", &block);
         Ok(())
     }
 
@@ -973,6 +1031,8 @@ fn key_above(a: (u32, u32), b: (u32, u32)) -> bool {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use moonblokz_chain_types::{
         APPROVAL_LATE_COUNT_SIZE, APPROVAL_LATE_ENTRY_SIZE, APPROVAL_M_OFFSET,
@@ -3242,5 +3302,200 @@ mod tests {
         assert_eq!(engine.late_held[0], 1, "node 0 held");
         assert!(engine.accumulated_vote.iter().all(|&v| v == 0));
         assert_eq!(engine.top_creator(), Some(0), "held, yet on top");
+    }
+
+    /// This thread's log lines while `run` runs; none without the `logging`
+    /// feature.
+    fn heard(run: impl FnOnce()) -> std::vec::Vec<std::string::String> {
+        std::thread_local! {
+            static LINES: core::cell::RefCell<std::vec::Vec<std::string::String>> =
+                const { core::cell::RefCell::new(std::vec::Vec::new()) };
+        }
+        #[cfg(feature = "logging")]
+        {
+            struct Capture;
+            impl log::Log for Capture {
+                fn enabled(&self, _: &log::Metadata) -> bool {
+                    true
+                }
+                fn log(&self, record: &log::Record) {
+                    let line = std::format!("{} {}", record.level(), record.args());
+                    LINES.with(|lines| lines.borrow_mut().push(line));
+                }
+                fn flush(&self) {}
+            }
+            let _ = log::set_logger(&Capture);
+            log::set_max_level(log::LevelFilter::Trace);
+        }
+        LINES.with(|lines| lines.borrow_mut().clear());
+        run();
+        LINES.with(|lines| lines.take())
+    }
+
+    /// `lines` in a build with records, none in one without.
+    fn records(lines: &[std::string::String]) -> &[std::string::String] {
+        if cfg!(feature = "logging") {
+            lines
+        } else {
+            &[]
+        }
+    }
+
+    fn hex(hash: &[u8]) -> std::string::String {
+        hash.iter().map(|b| std::format!("{b:02x}")).collect()
+    }
+
+    /// Builds a block into the buffer and returns its length.
+    type Build<'a> = &'a dyn Fn(&mut [u8; MAX_BLOCK_SIZE_T]) -> usize;
+
+    /// FR64 (DEC-654): applying and undoing a block writes a line for each node
+    /// it moves by more than interest and one closing line; the check before
+    /// the pass that writes tells nothing.
+    fn steps_told(
+        engine: &mut TestEngine,
+        block: Build<'_>,
+        exit: Option<Build<'_>>,
+        liveness: Option<u32>,
+        want: &[(usize, &str)],
+    ) {
+        let (mut a, mut b) = ([0u8; MAX_BLOCK_SIZE_T], [0u8; MAX_BLOCK_SIZE_T]);
+        let len = block(&mut a);
+        let exit_len = exit.map(|exit| exit(&mut b));
+        let view = || BlockView::from_bytes(&a[..len]).ok().expect("parses");
+        let exit = || exit_len.map(|len| BlockView::from_bytes(&b[..len]).ok().expect("parses"));
+        let before = engine.accumulated_vote;
+        let sum = |votes: &[u32]| votes.iter().map(|v| u64::from(*v)).sum::<u64>();
+        let nodes = |votes: &[u32]| votes.iter().filter(|v| **v > 0).count();
+        let name = std::format!("{}:{}", view().sequence(), hex(&view().hash()));
+        let up = heard(|| {
+            engine
+                .apply_block(view(), |_| false, liveness, exit())
+                .expect("applies");
+        });
+        let after = engine.accumulated_vote;
+        let down = heard(|| {
+            engine
+                .undo_block(view(), |_| false, liveness, exit())
+                .expect("undoes");
+        });
+        assert_eq!(engine.accumulated_vote, before);
+        let lines = |dir: &str, from: &[u32], to: &[u32]| {
+            let mut lines: std::vec::Vec<_> = want
+                .iter()
+                .map(|(node, step)| {
+                    std::format!(
+                        "TRACE vote node={node} step={step} before={} after={}",
+                        from[*node],
+                        to[*node]
+                    )
+                })
+                .collect();
+            lines.push(std::format!(
+                "TRACE votes dir={dir} block={name} nodes={} before={} after={}",
+                nodes(to),
+                sum(from),
+                sum(to)
+            ));
+            lines
+        };
+        assert_eq!(up, records(&lines("apply", &before, &after)));
+        assert_eq!(down, records(&lines("undo", &after, &before)));
+    }
+
+    #[test]
+    fn the_vote_steps_are_told() {
+        let crypto = &test_crypto();
+        let mut engine = TestEngine::new_for_test(test_vote_scale(), TEST_VOTE_INTEREST);
+        for (node, vote) in [(1, 500), (2, 1000), (3, 2000), (4, 3000), (9, 700)] {
+            engine.set_accumulated_vote_for_test(node, vote);
+        }
+        // A credit to 4, liveness to 1; 9 only grows. 5 creates with no vote.
+        steps_told(
+            &mut engine,
+            &|buf| make_vote_block(5, 4, buf, crypto).serialized_bytes().len(),
+            None,
+            Some(1),
+            &[(1, "liveness"), (4, "credit")],
+        );
+        // Both to one node, and a creator with votes.
+        let grown = grown_of(2000);
+        let nt = nt_with_vote(4);
+        steps_told(
+            &mut engine,
+            &|buf| {
+                make_block_view(3, grown, 3, 0, Some(nt.as_bytes()), buf, crypto)
+                    .serialized_bytes()
+                    .len()
+            },
+            None,
+            Some(4),
+            &[(3, "creator"), (4, "credit+liveness")],
+        );
+        // A deviation's penalty. The creator's own credit is wiped.
+        let nt = nt_with_vote(3);
+        steps_told(
+            &mut engine,
+            &|buf| {
+                make_block_view(
+                    3,
+                    grown,
+                    2,
+                    grown_of(1000),
+                    Some(nt.as_bytes()),
+                    buf,
+                    crypto,
+                )
+                .serialized_bytes()
+                .len()
+            },
+            None,
+            None,
+            &[(2, "penalty"), (3, "creator")],
+        );
+        steps_told(
+            &mut engine,
+            &|buf| {
+                make_twin_fact_block(5, 0, 4, grown_of(3000), buf, crypto)
+                    .serialized_bytes()
+                    .len()
+            },
+            None,
+            None,
+            &[(4, "twin")],
+        );
+        let late = |buf: &mut [u8; MAX_BLOCK_SIZE_T]| {
+            make_evidence_block(5, &[(4, grown_of(3000))], buf, crypto)
+                .serialized_bytes()
+                .len()
+        };
+        steps_told(&mut engine, &late, None, None, &[(4, "late")]);
+        // The hold's end, when nothing else moves the node.
+        let mut buf = [0u8; MAX_BLOCK_SIZE_T];
+        let evidence = make_evidence_block(5, &[(4, grown_of(3000))], &mut buf, crypto);
+        engine
+            .apply_block(evidence, |_| false, None, None)
+            .expect("applies");
+        steps_told(
+            &mut engine,
+            &|buf| make_vote_block(5, 4, buf, crypto).serialized_bytes().len(),
+            Some(&late),
+            None,
+            &[(4, "hold-end")],
+        );
+    }
+
+    /// A refused block writes nothing: the check comes before the pass.
+    #[test]
+    fn a_refused_block_tells_no_vote_step() {
+        let mut engine = TestEngine::new_for_test(test_vote_scale(), TEST_VOTE_INTEREST);
+        engine.set_accumulated_vote_for_test(1, 5000);
+        engine.set_accumulated_vote_for_test(4, u32::MAX);
+        let crypto = test_crypto();
+        let mut buf = [0u8; MAX_BLOCK_SIZE_T];
+        let block = make_vote_block(1, 2, &mut buf, &crypto);
+        let lines = heard(|| {
+            assert!(engine.apply_block(block, |_| false, None, None).is_err());
+        });
+        assert!(lines.is_empty(), "{lines:?}");
     }
 }
