@@ -1,3 +1,5 @@
+> **This repository has moved.** MoonBlokz is developed in one repository now: [moonblokz/moonblokz](https://github.com/moonblokz/moonblokz). The content of this one is in [`crates/moonblokz-vote`](https://github.com/moonblokz/moonblokz/tree/main/crates/moonblokz-vote), with its history. This copy is archived and no longer changes.
+
 # moonblokz-vote
 
 Standalone `no_std`, no-alloc MoonBlokz vote engine — per-node accumulated-vote registry with FR37 checked forward accumulation, capped anti-capture interest, reversible rollback, balance-block seeding, creator reset, and FR38 next-eligible-creator selection.
